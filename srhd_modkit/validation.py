@@ -39,6 +39,32 @@ def has_mod_list_resources(root: Path) -> bool:
     return False
 
 
+def module_info_encoding_issue(data: bytes) -> tuple[str, str] | None:
+    """Severity and message when the game may misread ModuleInfo.txt.
+
+    The game switches to UTF-16 only on a little-endian BOM; anything else is
+    decoded with the Windows ANSI code page. Plain ASCII survives that on any
+    system, other text only where the code page matches the file.
+    """
+
+    if data.startswith(b"\xff\xfe"):
+        return None
+    if data.startswith(b"\xfe\xff") or b"\x00" in data[:4096]:
+        return (
+            "error",
+            "ModuleInfo.txt в UTF-16 без BOM или в big-endian: игра не прочитает его. "
+            "Сохраните файл в UTF-16 LE с BOM.",
+        )
+    if any(byte >= 0x80 for byte in data):
+        return (
+            "warning",
+            "ModuleInfo.txt без BOM UTF-16 содержит не-ASCII текст: игра прочитает его в "
+            "кодировке Windows, и на системе с другой кодировкой (например, UTF-8) "
+            "русский текст будет пустым. Сохраните файл в UTF-16 LE с BOM.",
+        )
+    return None
+
+
 def validate_mod(mod: ModRecord) -> list[Issue]:
     issues: list[Issue] = []
     for text_issue in lint_game_text(
@@ -57,6 +83,10 @@ def validate_mod(mod: ModRecord) -> list[Issue]:
                 mod.name,
             )
         )
+    encoding_issue = module_info_encoding_issue(mod.module.path.read_bytes())
+    if encoding_issue:
+        severity, message = encoding_issue
+        issues.append(Issue(severity, "module-info-encoding", message, mod.module.path, mod.name))
     name = mod.module.name.strip()
     if not name:
         issues.append(Issue("error", "missing-name", "В ModuleInfo.txt отсутствует Name.", mod.module.path, mod.name))

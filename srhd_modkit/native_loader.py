@@ -939,7 +939,8 @@ outputs = ["{relative_mod}/Native/{plugin_id}.XenoPlugin.dll"]
             # NoNormalResources the game leaves it out of the mod list.
             f"Name={selected_name}\nAuthor={author}\nNoNormalResources=1\n"
             "Section=OtherMods\nPriority=0\nLanguages=Rus\n",
-            "cp1251",
+            # UTF-16 LE with BOM reads the same on every Windows code page.
+            "utf-16",
         ),
         root / "Native" / f"{plugin_id}.XenoPlugin.ini": ("[Plugin]\nEnabled=1\n", "utf-8"),
         root / "SOURCE" / "Native" / plugin_id / "xeno_plugin_api.h": (_SDK_HEADER, "utf-8"),

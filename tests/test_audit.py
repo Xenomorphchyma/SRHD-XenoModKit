@@ -24,7 +24,7 @@ from srhd_modkit.quests import (
 )
 from srhd_modkit.scripts import RSON_FILE_ID, RSON_FILE_VERSION
 from srhd_modkit.toolchain import Toolchain
-from srhd_modkit.validation import has_mod_list_resources
+from srhd_modkit.validation import has_mod_list_resources, module_info_encoding_issue
 
 
 def _mod(root: Path) -> None:
@@ -356,6 +356,29 @@ class AuditTests(unittest.TestCase):
             )
             codes = {item.code for item in audit_mod(root, profile="dev").issues}
             self.assertNotIn("hidden-from-mod-list", codes)
+
+    def test_module_info_encoding_follows_the_game_probe(self) -> None:
+        text = "Name=AuditFixture\nNoNormalResources=1\nSection=Test\nSmallDescription=Описание\n"
+        for data, expected in (
+            (b"\xff\xfe" + text.encode("utf-16-le"), None),
+            (text.encode("cp1251"), "warning"),
+            (b"\xef\xbb\xbf" + text.encode("utf-8"), "warning"),
+            (text.encode("utf-16-le"), "error"),
+            (b"\xfe\xff" + text.encode("utf-16-be"), "error"),
+            (text.replace("Описание", "Text").encode("ascii"), None),
+        ):
+            with self.subTest(data=data[:4]), tempfile.TemporaryDirectory() as name:
+                self.assertEqual(
+                    (module_info_encoding_issue(data) or (None,))[0], expected
+                )
+                root = Path(name) / "AuditFixture"
+                _mod(root)
+                (root / "ModuleInfo.txt").write_bytes(data)
+                issues = [
+                    item for item in audit_mod(root, profile="dev").issues
+                    if item.code == "module-info-encoding"
+                ]
+                self.assertEqual([item.severity for item in issues], [expected] if expected else [])
 
     def test_mod_list_resources_follow_the_game_probe(self) -> None:
         for resource, listed in (
