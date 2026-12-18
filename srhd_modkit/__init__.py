@@ -140,6 +140,7 @@ from .hidden_process import (
     inspect_hidden_processes,
     terminate_hidden_processes,
 )
+from .native_settings import settings_log
 from .native_loader import (
     NATIVE_HOST_API,
     NATIVE_LOADER_MINIMUM_VERSION,
@@ -339,6 +340,7 @@ __all__ = [
     "NativePluginInfo",
     "NativeScriptFunctionInfo",
     "PeDllInfo",
+    "settings_log",
     "initialize_native_mod",
     "inspect_native_dll",
     "discover_native_script_functions",
@@ -365,4 +367,4 @@ __all__ = [
     "build_quest_from_json",
 ]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

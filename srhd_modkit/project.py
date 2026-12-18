@@ -16,7 +16,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
 from .files import build_manifest, iter_files, sha256_file, stage_tree
+from .native_loader import inspection_scope
 from .release import (
+    _apply_deploy_plan,
     DeployResult,
     build_release,
     deploy_mod,
@@ -54,6 +56,7 @@ _VARIANT_CONTROL_KEYS = {
     "overlays",
     "variables",
     "strip_sources",
+    "embed_native_defaults",
 }
 
 _WINDOWS_RESERVED_COMPONENTS = {
@@ -1493,6 +1496,7 @@ def _project_tools_report(toolchain: Toolchain) -> list[dict[str, Any]]:
     return [item for item in toolchain.status() if item.get("available")]
 
 
+@inspection_scope
 def build_project(
     path: str | Path = ".",
     *,
@@ -1568,10 +1572,17 @@ def build_project(
             }
         )
 
+        embed = variant_config.get("embed_native_defaults", False)
+        if not isinstance(embed, bool):
+            raise ProjectConfigError("embed_native_defaults должен быть true или false")
+        if embed:
+            from .native_loader import _embed_staged_defaults
+            _embed_staged_defaults(full_mod)
         build_destination_root = project.build_root / variant_name
         deployment = deploy_mod(
             full_mod,
             build_destination_root,
+            preserve_native=False,
             prefix=prefix,
             strip_sources=strip_sources,
             tools_root=selected_tools_root,
@@ -1661,6 +1672,7 @@ def resolve_project_target(
     return ProjectTarget(selected, root, prefix)
 
 
+@inspection_scope
 def deploy_project(
     path: str | Path = ".",
     *,
@@ -1692,16 +1704,7 @@ def deploy_project(
     )
     deployment: DeployResult | None = None
     if not dry_run:
-        deployment = deploy_mod(
-            build.output,
-            selected_target.root,
-            prefix=selected_target.prefix,
-            strip_sources=False,
-            tools_root=tools_root or build.project.tools_root,
-            warnings_as_errors=warnings_as_errors,
-            allow=build.audit_allow,
-            overwrite=True,
-        )
+        deployment = _apply_deploy_plan(plan, overwrite=True, warnings_as_errors=warnings_as_errors)
     return {
         "schema": PROJECT_DEPLOY_SCHEMA,
         "project": str(build.project.path),
@@ -1717,9 +1720,9 @@ def deploy_project(
             ],
             "passive_preview_command": "project plan",
         },
-        "build": build.as_dict(),
+        "build": build.as_dict(include_audit=False),
         "plan": plan.as_dict(),
-        "deploy": deployment.as_dict() if deployment is not None else None,
+        "deploy": deployment.as_dict(include_audit=False) if deployment is not None else None,
     }
 
 
@@ -1739,6 +1742,7 @@ def _publish_output(
     return (project.root / "Releases" / f"{project.name}-{variant}.zip").resolve()
 
 
+@inspection_scope
 def publish_project(
     path: str | Path = ".",
     *,

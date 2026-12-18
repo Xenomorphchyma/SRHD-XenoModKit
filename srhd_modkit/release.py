@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Iterator, Sequence
 
+from .native_loader import inspection_scope, inspect_native_dll
 from .audit import AuditProfile, AuditReport, audit_mod
 from .files import (
     build_manifest,
@@ -137,6 +138,7 @@ class DeployResult:
     report: AuditReport
     modcfg_modified: bool = False
     schema: str = DEPLOY_SCHEMA
+    preserved: tuple[str, ...] = ()
 
     def as_dict(self, *, include_audit: bool = True) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -153,6 +155,7 @@ class DeployResult:
             "excluded_file_count": self.excluded_file_count,
             "exclude": list(self.exclude),
             "strip_sources": self.strip_sources,
+            "preserved": list(self.preserved),
             "modcfg_modified": self.modcfg_modified,
         }
         if include_audit:
@@ -180,6 +183,7 @@ class DeployPlan:
     source_manifest: dict[str, Any]
     target_manifest: dict[str, Any]
     schema: str = DEPLOY_PLAN_SCHEMA
+    preserved: tuple[str, ...] = ()
 
     def as_dict(self, *, include_audit: bool = True) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -192,6 +196,7 @@ class DeployPlan:
             "audit_coverage_complete": self.report.coverage_complete,
             "audit_operational_failure": self.report.operational_failure,
             "strip_sources": self.strip_sources,
+            "preserved": list(self.preserved),
             "exclude": list(self.exclude),
             "file_count": self.file_count,
             "total_size": self.total_size,
@@ -199,6 +204,7 @@ class DeployPlan:
                 "added": len(self.added),
                 "changed": len(self.changed),
                 "removed": len(self.removed),
+                "preserved": len(self.preserved),
                 "identical": len(self.identical),
                 "excluded": len(self.excluded),
             },
@@ -484,6 +490,27 @@ def _deploy_destination(destination_root: Path, prefix: str) -> Path:
     return destination
 
 
+def _player_configs(staged: Path, source: dict, target: dict) -> tuple[str, ...]:
+    """Carry forward only configs owned by shipped embedded resources."""
+    old, new = _manifest_index(target), _manifest_index(source)
+    keep = []
+    for key in sorted(old.keys() - new.keys()):
+        automatic = key.startswith("native/") and key.endswith(".xenoplugin.ini")
+        if automatic:
+            sibling = key[:-4] + ".dll"
+        elif staged.name.casefold() == "xenohangarpaging" and key == "xenonativeplugin.ini":
+            sibling = "xenohangarpaging.runtime.dll"
+        else:
+            continue
+        if sibling not in new:
+            continue
+        pe = inspect_native_dll(staged / new[sibling]["path"])
+        if (pe.defaults if automatic else pe.manifest_data):
+            keep.append(old[key]["path"])
+    return tuple(keep)
+
+
+@inspection_scope
 def plan_deploy(
     mod_dir: str | Path,
     destination_root: str | Path,
@@ -496,6 +523,7 @@ def plan_deploy(
     allow: Sequence[str] = (),
     warnings_as_errors: bool = False,
     require_complete: bool = False,
+    preserve_native: bool = True,
 ) -> DeployPlan:
     mod_dir = Path(mod_dir).resolve()
     destination_root = Path(destination_root).absolute()
@@ -507,6 +535,7 @@ def plan_deploy(
     if destination == mod_dir or destination in mod_dir.parents or mod_dir in destination.parents:
         raise ValueError("Исходный мод и папка развёртывания не должны быть вложены друг в друга")
 
+    full_manifest = build_manifest(mod_dir)
     source_report = audit_mod(
         mod_dir,
         profile=AuditProfile.RELEASE,
@@ -520,28 +549,29 @@ def plan_deploy(
         exclude,
         strip_sources=strip_sources,
     )
-    full_manifest = build_manifest(mod_dir)
     with tempfile.TemporaryDirectory(prefix=".srhd-deploy-plan-") as temp_name:
         staged = Path(temp_name) / mod_dir.name
         stage_tree(mod_dir, staged, exclude=effective_exclude)
         source_manifest = build_manifest(staged)
-        staged_report = audit_mod(
-            staged,
-            profile=AuditProfile.RELEASE,
-            tools_root=tools_root,
-            install_subpath=archive_prefix,
-            source_root=source_root,
-            allow=allow,
-        )
-        staged_report = _retarget_audit_report(staged_report, staged, mod_dir)
+        if _manifest_files(source_manifest) == _manifest_files(full_manifest):
+            staged_report = source_report
+        else:
+            staged_report = _retarget_audit_report(audit_mod(
+                staged, profile=AuditProfile.RELEASE, tools_root=tools_root,
+                install_subpath=archive_prefix, source_root=source_root, allow=allow,
+            ), staged, mod_dir)
+        target_manifest = build_manifest(destination) if destination.is_dir() else {"files": []}
+        preserved = _player_configs(staged, source_manifest, target_manifest) if preserve_native else ()
     report = (
         source_report
         if source_report.blocking_issues(warnings_as_errors=warnings_as_errors)
         or (require_complete and not source_report.coverage_complete)
         else staged_report
     )
-    target_manifest = build_manifest(destination) if destination.is_dir() else {"files": []}
     added, changed, removed, identical = _deployment_diff(source_manifest, target_manifest)
+    removed = tuple(p for p in removed if p not in preserved)
+    sizes = _manifest_files(target_manifest)
+    keep_size = sum(sizes[p][0] for p in preserved)
     included_keys = set(_manifest_index(source_manifest))
     excluded_files = tuple(
         item["path"]
@@ -560,8 +590,9 @@ def plan_deploy(
         excluded=excluded_files,
         exclude=effective_exclude,
         strip_sources=strip_sources,
-        file_count=len(source_manifest.get("files", [])),
-        total_size=sum(int(item["size"]) for item in source_manifest.get("files", [])),
+        preserved=preserved,
+        file_count=len(source_manifest.get("files", [])) + len(preserved),
+        total_size=keep_size + sum(int(item["size"]) for item in source_manifest.get("files", [])),
         report=report,
         blocked=bool(report.blocking_issues(warnings_as_errors=warnings_as_errors))
         or (require_complete and not report.coverage_complete),
@@ -720,8 +751,9 @@ def deploy_mod(
     warnings_as_errors: bool = False,
     overwrite: bool = False,
     require_complete: bool = False,
+    preserve_native: bool = True,
 ) -> DeployResult:
-    """Audit and publish an exact game-ready mod directory without merging.
+    """Publish a verified replacement, retaining only recognized user INIs.
 
     The destination is staged next to the final directory, verified by SHA-256,
     and then swapped into place.  Existing contents are moved out first, so
@@ -740,7 +772,15 @@ def deploy_mod(
         allow=allow,
         warnings_as_errors=warnings_as_errors,
         require_complete=require_complete,
+        preserve_native=preserve_native,
     )
+    return _apply_deploy_plan(plan, overwrite=overwrite, warnings_as_errors=warnings_as_errors,
+                              require_complete=require_complete)
+
+
+def _apply_deploy_plan(plan: DeployPlan, *, overwrite: bool, warnings_as_errors: bool = False,
+                       require_complete: bool = False) -> DeployResult:
+    strip_sources = plan.strip_sources
     if plan.blocked:
         raise ReleaseBlockedError(
             plan.report,
@@ -770,6 +810,9 @@ def deploy_mod(
                 f"Существующая папка назначения содержит ссылку или junction: {unsafe}"
             )
         old_manifest = build_manifest(destination) if replaced_existing else {"files": []}
+        old_files_snapshot = _manifest_files(plan.target_manifest)
+        if _manifest_files(old_manifest) != old_files_snapshot:
+            raise OSError("Содержимое цели изменилось после составления плана")
         transaction_id = uuid.uuid4().hex
         transaction = destination.parent / f".{destination.name}.srhd-deploy-{transaction_id}"
         transaction.mkdir()
@@ -801,17 +844,28 @@ def deploy_mod(
             expected_files = _manifest_files(staged_manifest)
             if expected_files != _manifest_files(plan.source_manifest):
                 raise OSError("Состав исходного мода изменился после dry-run-плана; повторите сборку")
+            for relative in plan.preserved:
+                target = staged / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(destination / relative, target)
+                if (target.stat().st_size, sha256_file(target)) != old_files_snapshot[relative]:
+                    raise OSError(f"Настройки изменились при переносе {relative}")
+                expected_files[relative] = old_files_snapshot[relative]
             metadata["state"] = "staged"
             metadata["staged_manifest_sha256"] = hashlib.sha256(
                 json.dumps(expected_files, sort_keys=True).encode("utf-8")
             ).hexdigest()
             _write_transaction(metadata_path, metadata)
-            if replaced_existing:
-                os.replace(destination, backup)
-                previous_moved = True
-                metadata["state"] = "previous-moved"
-                _write_transaction(metadata_path, metadata)
             try:
+                if replaced_existing:
+                    os.replace(destination, backup)
+                    previous_moved = True
+                    metadata["state"] = "previous-moved"
+                    _write_transaction(metadata_path, metadata)
+                # Check the previously installed directory after renaming it.
+                # Changes while staging must roll back, including a newly created INI.
+                if previous_moved and _manifest_files(build_manifest(backup)) != old_files_snapshot:
+                    raise OSError("Содержимое цели изменилось при подготовке замены")
                 os.replace(staged, destination)
                 published = True
                 metadata["state"] = "published"
@@ -819,6 +873,8 @@ def deploy_mod(
                 deployed_manifest = build_manifest(destination)
                 if _manifest_files(deployed_manifest) != expected_files:
                     raise OSError("Проверка развёрнутой папки по SHA-256 не пройдена")
+                metadata["state"] = "verified"
+                _write_transaction(metadata_path, metadata)
             except Exception:
                 try:
                     if published and destination.exists():
@@ -827,8 +883,6 @@ def deploy_mod(
                     if previous_moved and backup.exists():
                         os.replace(backup, destination)
                         previous_moved = False
-                    metadata["state"] = "rolled-back"
-                    _write_transaction(metadata_path, metadata)
                 except Exception as rollback_error:
                     metadata["state"] = "rollback-failed"
                     metadata["rollback_error"] = str(rollback_error)
@@ -840,10 +894,14 @@ def deploy_mod(
                         "Развёртывание не завершено и автоматический откат не удался; "
                         f"резервная копия сохранена в {backup}"
                     ) from rollback_error
+                # An unavailable journal must not mask a successful rollback.
+                metadata["state"] = "rolled-back"
+                try:
+                    _write_transaction(metadata_path, metadata)
+                except OSError:
+                    pass
                 raise
 
-            metadata["state"] = "verified"
-            _write_transaction(metadata_path, metadata)
             old_files = set(_manifest_files(old_manifest))
             new_files = set(expected_files)
             result = DeployResult(
@@ -854,6 +912,7 @@ def deploy_mod(
                 verified=True,
                 replaced_existing=replaced_existing,
                 stale_files_removed=len(old_files - new_files),
+                preserved=plan.preserved,
                 excluded_file_count=len(plan.excluded),
                 exclude=effective_exclude,
                 strip_sources=strip_sources,

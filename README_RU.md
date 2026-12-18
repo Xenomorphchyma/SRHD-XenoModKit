@@ -1,4 +1,15 @@
-# SRHD ModKit 1.0.0
+# SRHD ModKit 1.1.0
+
+XenoModKit 1.1.0 поддерживает меню XenoNativeLoader 0.8.4. Команда
+`native init --settings` создаёт плагин с примером применения, отката и встроенным INI.
+`native inspect` и `native validate` проверяют имена экспортов и ресурс `XENO_DEFAULT_INI` без запуска DLL.
+`native log XenoNative.log` показывает, какие настройки можно применить в меню и какие требуют перезапуска.
+[Инструкция для авторов модов](NATIVE_LOADER_RU.md#настройки-в-меню).
+
+`project deploy` сохраняет существующие INI автоматических DLL со встроенными значениями.
+Проверьте `project deploy --dry-run` перед заменой. Команды `audit` и `release check` объединяют
+одинаковые предупреждения в консоли. Ключ `--verbose` показывает все места, `--json` сохраняет
+полный перечень и исходные счётчики.
 
 Публичная GitHub-версия называется **SRHD XenoModKit**. Внутренние имена
 каталога, Python-пакета и CLI не переименованы. Автор и сопровождающий:
@@ -176,7 +187,7 @@ x86 PE32 и точные ABI exports `XenoPlugin_Query` / `XenoPlugin_Initialize
 сигнатуры EXE и хуки окончательно проверяет Loader/игра. `dsound.dll`,
 `XenoCore.dll` и общий `XenoNative.ini` не входят в обычный мод. Подробнее:
 [NATIVE_LOADER_RU.md](NATIVE_LOADER_RU.md). Сам Loader не обязателен для
-обычных модов и не входит в ModKit; актуальная проверенная версия 0.8.0 и
+обычных модов и не входит в ModKit; базовый шаблон проверен в игре с версией 0.8.0 и
 реальные примеры модов публикуются в
 [XenoMods](https://github.com/Xenomorphchyma/XenoMods).
 

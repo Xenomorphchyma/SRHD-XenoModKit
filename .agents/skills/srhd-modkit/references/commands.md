@@ -77,6 +77,15 @@ python -B srhd.py project clean --json
 сборку и может обновить `.srhd-build`/`.srhd-cache`. `project clean` без
 `--apply` является только dry-run; `--build` и `--cache` включаются явно.
 
+## Меню XenoNativeLoader 0.8.4
+
+```powershell
+python -B srhd.py native init "<WORK>/Demo" --id Demo --settings
+python -B srhd.py native log "<GAME>/XenoNative.log" --json
+```
+
+Режим каждого ключа проверяйте по `settings_policy`. Встраивание `XENO_DEFAULT_INI` работает при `project build` на Windows для автоматических DLL. См. `NATIVE_LOADER_RU.md`.
+
 ## XenoNativeLoader Host API V1 (0.6.5+, проверено 0.8.0)
 
 ```powershell

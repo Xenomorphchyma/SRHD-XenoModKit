@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
 import json
 import locale
 import os
@@ -8,12 +9,22 @@ import re
 import struct
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
-from .files import iter_files, sha256_file
-
+from .files import iter_files
+from .native_settings import (
+    LIMIT,
+    SETTINGS_EXPORT,
+    default_resource,
+    embedding_inputs,
+    literal_bindings,
+    settings_schema,
+    write_resource,
+)
 
 NATIVE_LOADER_SCHEMA = "srhd-modkit-native-loader-v1"
 NATIVE_LOADER_MINIMUM_VERSION = "0.6.5"
@@ -56,6 +67,9 @@ class PeDllInfo:
     is_dll: bool
     exports: tuple[str, ...]
     sha256: str
+    defaults: bytes | None = None
+    signed: bool = False
+    manifest_data: bytes | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +79,10 @@ class PeDllInfo:
             "pe_kind": self.pe_kind,
             "is_dll": self.is_dll,
             "exports": list(self.exports),
+            "settings_export": SETTINGS_EXPORT in self.exports,
+            "embedded_manifest": self.manifest_data is not None,
+            "embedded_defaults": self.defaults is not None,
+            "certificate_table": self.signed,
             "sha256": self.sha256,
         }
 
@@ -78,6 +96,7 @@ class NativePluginInfo:
     enabled: bool
     legacy: bool
     pe: PeDllInfo | None = None
+    settings: tuple[dict, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +107,7 @@ class NativePluginInfo:
             "enabled": self.enabled,
             "legacy": self.legacy,
             "pe": self.pe.as_dict() if self.pe is not None else None,
+            "settings": list(self.settings),
         }
 
 
@@ -133,12 +153,17 @@ class NativeLoaderReport:
         return not any(issue.severity == "error" for issue in self.issues)
 
     def as_dict(self) -> dict[str, Any]:
+        embedded = any(p.pe and (p.pe.defaults or p.pe.manifest_data) for p in self.plugins)
         return {
             "schema": self.schema,
             "root": str(self.root),
             "loader": {
-                "minimum_version": NATIVE_LOADER_VERSION,
-                "tested_version": NATIVE_LOADER_TESTED_VERSION,
+                "minimum_version": "0.8.4" if embedded else NATIVE_LOADER_VERSION,
+                "host_api_minimum": NATIVE_LOADER_VERSION,
+                "base_template_tested_version": NATIVE_LOADER_TESTED_VERSION,
+                **({} if embedded else {"tested_version": NATIVE_LOADER_TESTED_VERSION}),
+                "embedded_ini_version": "0.8.4",
+                "settings_version": "0.8.4",
                 "source": NATIVE_LOADER_SOURCE_URL,
                 "host_api": NATIVE_HOST_API,
                 "activation": "active-ModCFG-entry + ModuleInfo Priority/Dependence",
@@ -152,7 +177,7 @@ class NativeLoaderReport:
                 "mod_root": ["ModuleInfo.txt", "Native/", "SOURCE/"],
                 "runtime": [
                     "Native/<Plugin>.XenoPlugin.dll",
-                    "Native/<Plugin>.XenoPlugin.ini",
+                    "Native/<Plugin>.XenoPlugin.ini or XENO_DEFAULT_INI (0.8.4+)",
                 ],
                 "source": ["SOURCE/Native/<Plugin>/", "SOURCE/Native/build.ps1"],
                 "rules": [
@@ -162,9 +187,8 @@ class NativeLoaderReport:
                     "Native Script API sidecar (*.XenoScriptApi.json) хранится в SOURCE/Native и не публикуется в игровом архиве",
                 ],
                 "detected_config_files": sorted(
-                    str(plugin.manifest)
-                    for plugin in self.plugins
-                    if plugin.manifest is not None
+                    str(path) for plugin in self.plugins
+                    for path in {plugin.manifest, plugin.config} if path and path.is_file()
                 ),
             },
             "plugins": [plugin.as_dict() for plugin in self.plugins],
@@ -190,11 +214,37 @@ def _u32(data: bytes, offset: int) -> int:
     return struct.unpack_from("<I", data, offset)[0]
 
 
-def inspect_native_dll(path: str | Path) -> PeDllInfo:
-    """Inspect a plugin DLL without loading or executing untrusted code."""
+_inspection: ContextVar[dict[str, PeDllInfo] | None] = ContextVar("native_inspection", default=None)
 
+
+def inspection_scope(func):
+    """Bound parsed PE metadata to a single build, including nested plans."""
+    @wraps(func)
+    def run(*args, **kwargs):
+        if _inspection.get() is not None:
+            return func(*args, **kwargs)
+        token = _inspection.set({})
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _inspection.reset(token)
+    return run
+
+
+def inspect_native_dll(path: str | Path) -> PeDllInfo:
     source = Path(path).resolve()
     data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    cache = _inspection.get()
+    if cache is not None and digest in cache:
+        return replace(cache[digest], path=source)
+    info = _parse_pe(source, data, digest)
+    if cache is not None and len(cache) < 64:
+        cache[digest] = info
+    return info
+
+
+def _parse_pe(source: Path, data: bytes, digest: str) -> PeDllInfo:
     if len(data) < 64 or data[:2] != b"MZ":
         raise ValueError("файл не имеет DOS/PE сигнатуры MZ")
     pe_offset = _u32(data, 0x3C)
@@ -267,7 +317,11 @@ def inspect_native_dll(path: str | Path) -> PeDllInfo:
         pe_kind,
         bool(characteristics & 0x2000),
         tuple(sorted(set(exports), key=str.casefold)),
-        sha256_file(source),
+        digest,
+        default_resource(data, directory, rva_offset) if directory + 24 <= optional + optional_size else None,
+        bool(directory + 40 <= optional + optional_size and _u32(data, directory + 32)),
+        default_resource(data, directory, rva_offset, "XENO_MANIFEST_INI")
+        if directory + 24 <= optional + optional_size else None,
     )
 
 
@@ -453,7 +507,10 @@ def discover_native_script_functions(
 
 
 def _decode_ini(path: Path) -> str:
-    data = path.read_bytes()
+    return _decode_config(path.read_bytes())
+
+
+def _decode_config(data: bytes) -> str:
     if data.startswith(b"\xff\xfe"):
         return data.decode("utf-16")
     if data.startswith(b"\xfe\xff"):
@@ -493,7 +550,7 @@ def _bool_value(
     actual_section = _section_name(parser, section)
     if actual_section is None or not parser.has_option(actual_section, key):
         return default, True
-    raw = parser.get(actual_section, key).strip().casefold()
+    raw = re.split("[;#]", parser.get(actual_section, key), maxsplit=1)[0].strip().casefold()
     if raw in _TRUE_VALUES:
         return True, True
     if raw in _FALSE_VALUES:
@@ -547,11 +604,18 @@ def _plugin_pe_issues(path: Path, pe: PeDllInfo, legacy: bool) -> list[NativeLoa
             )
         )
     if not legacy:
-        folded = {name.casefold() for name in pe.exports}
+        if SETTINGS_EXPORT not in pe.exports and any(
+            re.fullmatch(r"_?XenoPlugin_SettingsV1(?:@\d+)?", name, re.I) for name in pe.exports
+        ):
+            issues.append(NativeLoaderIssue(
+                "warning", "native-loader-settings-export-invalid",
+                "Регистр или декорация XenoPlugin_SettingsV1 расходится с ABI. Потребуется перезапуск.",
+                str(path), "В .def укажите XenoPlugin_SettingsV1=_XenoPlugin_SettingsV1@4",
+            ))
         missing = [
             name
             for name in (_QUERY_EXPORT, _INITIALIZE_EXPORT)
-            if name.casefold() not in folded
+            if name not in pe.exports
         ]
         if missing:
             issues.append(
@@ -566,6 +630,7 @@ def _plugin_pe_issues(path: Path, pe: PeDllInfo, legacy: bool) -> list[NativeLoa
     return issues
 
 
+@inspection_scope
 def validate_native_mod(path: str | Path) -> NativeLoaderReport:
     root = Path(path).resolve()
     if not root.is_dir():
@@ -591,6 +656,18 @@ def validate_native_mod(path: str | Path) -> NativeLoaderReport:
     issues: list[NativeLoaderIssue] = []
     discovered_paths: set[str] = set()
 
+    embedded_manifest = None
+    # This is the only built-in mod for which the loader seeds a manifest.
+    hangar = root / "XenoHangarPaging.Runtime.dll"
+    if root.name.casefold() == "xenohangarpaging" and hangar in files and not root_manifests:
+        try:
+            embedded_manifest = inspect_native_dll(hangar).manifest_data
+            if embedded_manifest:
+                manifests.append(root / "XenoNativePlugin.ini")
+                detected = True
+        except (OSError, ValueError) as exc:
+            issues.append(NativeLoaderIssue("error", "native-loader-plugin-pe-invalid", str(exc), str(hangar)))
+
     for bundled in files:
         if bundled.name.casefold() not in {"xenocore.dll", "dsound.dll", "xenonative.ini"}:
             continue
@@ -614,7 +691,7 @@ def validate_native_mod(path: str | Path) -> NativeLoaderReport:
         legacy: bool,
     ) -> None:
         pe: PeDllInfo | None = None
-        if enabled and dll is not None:
+        if dll is not None:
             key = str(dll.resolve(strict=False)).casefold()
             if key in discovered_paths:
                 issues.append(
@@ -649,11 +726,53 @@ def validate_native_mod(path: str | Path) -> NativeLoaderReport:
                             str(dll),
                         )
                     )
-        plugins.append(NativePluginInfo(source, manifest, dll, config, enabled, legacy, pe))
+        fields = {}
+        if not legacy and pe is not None:
+            sources = []
+            hints = {}
+            if source == "automatic" and SETTINGS_EXPORT in pe.exports and not pe.defaults:
+                stem = dll.name[:-len(".XenoPlugin.dll")]
+                cpp = root / "SOURCE" / "Native" / stem / (stem + ".cpp")
+                if cpp in files and cpp.stat().st_size <= LIMIT:
+                    hints = literal_bindings(cpp.read_text(encoding="utf-8-sig", errors="replace"))
+            if pe.defaults is not None:
+                if source != "automatic":
+                    issues.append(NativeLoaderIssue("warning", "native-loader-defaults-layout",
+                        "Для обычного плагина с манифестом XENO_DEFAULT_INI не создаёт файл автоматически", str(dll)))
+                sources.append((dll, pe.defaults))
+                if source == "automatic" and config and not config.is_file():
+                    try:
+                        parser = configparser.ConfigParser(interpolation=None, strict=False)
+                        parser.read_string(_decode_config(pe.defaults))
+                        enabled, _ = _bool_value(parser, "Plugin", "Enabled", True)
+                    except (configparser.Error, UnicodeError):
+                        pass  # settings_schema below reports invalid templates
+            if config and config.is_file() and config != manifest:
+                try:
+                    if config.stat().st_size <= LIMIT:
+                        sources.append((config, config.read_bytes()))
+                    else:
+                        issues.append(NativeLoaderIssue("warning", "native-loader-settings-size",
+                                                        "Меню пропускает INI больше 1 МиБ", str(config)))
+                except OSError as exc:
+                    issues.append(NativeLoaderIssue("warning", "native-loader-settings-read", str(exc), str(config)))
+            for path, content in sources:
+                try:
+                    rows, problems = settings_schema(_decode_config(content), fields or hints)
+                except UnicodeError as exc:
+                    rows, problems = {}, [str(exc)]
+                fields.update(rows)
+                for problem in problems:
+                    issues.append(NativeLoaderIssue("warning", "native-loader-settings-invalid", problem, str(path)))
+        plugins.append(NativePluginInfo(source, manifest, dll, config, enabled, legacy, pe, tuple(fields.values())))
 
     for manifest in sorted(manifests, key=lambda value: str(value).casefold()):
         try:
-            parser = _read_ini(manifest)
+            if embedded_manifest and manifest.parent == root:
+                parser = configparser.ConfigParser(interpolation=None, strict=False)
+                parser.read_string(_decode_config(embedded_manifest))
+            else:
+                parser = _read_ini(manifest)
         except Exception as exc:
             issues.append(
                 NativeLoaderIssue("error", "native-loader-manifest-invalid", str(exc), str(manifest))
@@ -684,11 +803,6 @@ def validate_native_mod(path: str | Path) -> NativeLoaderReport:
                         str(manifest),
                     )
                 )
-        if not enabled:
-            inspect_plugin(
-                source="manifest", manifest=manifest, dll=None, config=manifest, enabled=False, legacy=legacy
-            )
-            continue
         dll_value = parser.get(plugin_section, "Dll", fallback="").strip()
         if not dll_value:
             issues.append(
@@ -731,7 +845,8 @@ def validate_native_mod(path: str | Path) -> NativeLoaderReport:
                 )
             )
         inspect_plugin(
-            source="manifest", manifest=manifest, dll=dll, config=config, enabled=True, legacy=legacy
+            source="embedded-manifest" if embedded_manifest and manifest.parent == root else "manifest",
+            manifest=manifest, dll=dll, config=config, enabled=enabled, legacy=legacy
         )
 
     for dll in sorted(automatic_dlls, key=lambda value: str(value).casefold()):
@@ -775,34 +890,38 @@ def validate_native_mod(path: str | Path) -> NativeLoaderReport:
     return NativeLoaderReport(root, tuple(plugins), tuple(issues), detected, complete)
 
 
-_SDK_HEADER = r'''#pragma once
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <cstddef>
-#include <cstdint>
+def _embed_staged_defaults(root: Path) -> None:
+    """Only called on project build's disposable copy after overlays and artifacts."""
+    inputs = embedding_inputs(p.relative_to(root).as_posix() for p in iter_files(root))
+    report = validate_native_mod(root)
+    if len(inputs) != len(report.plugins) or not report.valid or any(p.source != "automatic" for p in report.plugins):
+        raise ValueError("embed_native_defaults требует automatic DLL без манифестов и ошибок native validate")
+    problems = [i for i in report.issues if i.code == "native-loader-settings-invalid"]
+    if problems:
+        raise ValueError(f"{problems[0].path}: {problems[0].message}")
+    for plugin in report.plugins:
+        dll, ini = plugin.dll, plugin.config
+        if not dll or not ini or not _inside(root, dll) or not _inside(root, ini):
+            raise ValueError("Неверный путь DLL или INI")
+        before = plugin.pe or inspect_native_dll(dll)
+        if before.signed or _plugin_pe_issues(dll, before, False):
+            raise ValueError(f"Требуется неподписанная PE32 DLL с корректными экспортами: {dll}")
+        if not ini.is_file() or not 0 < ini.stat().st_size <= LIMIT:
+            raise ValueError(f"Для встраивания требуется INI размером 1..1048576 байт: {ini}")
+        content = ini.read_bytes()
+        # Never update a hard link or the source DLL in place.
+        with tempfile.TemporaryDirectory(dir=dll.parent) as folder:
+            copy = Path(folder) / dll.name
+            copy.write_bytes(dll.read_bytes())
+            write_resource(copy, content)
+            after = inspect_native_dll(copy)
+            if after.defaults != content or after.exports != before.exports or after.machine != before.machine:
+                raise ValueError(f"Проверка DLL после встраивания не пройдена: {dll}")
+            os.replace(copy, dll)
+        ini.unlink()
 
-static const std::uint32_t XENO_NATIVE_HOST_API_V1 = 1;
-static const std::uint64_t XENO_PLUGIN_CAP_GALAXY_GENERATOR = 1ull << 0;
 
-typedef void (WINAPI* XenoHostLogFn)(const wchar_t*, const wchar_t*);
-typedef BOOL (WINAPI* XenoConfigGetBoolFn)(const wchar_t*, const wchar_t*, const wchar_t*, BOOL);
-typedef int (WINAPI* XenoConfigGetIntFn)(const wchar_t*, const wchar_t*, const wchar_t*, int, int, int);
-typedef DWORD (WINAPI* XenoConfigGetStringFn)(const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, wchar_t*, DWORD);
-
-struct XenoPluginHostV1 {
-    std::uint32_t size; std::uint32_t apiVersion; HMODULE gameModule;
-    const wchar_t* gameRoot; const wchar_t* executablePath; const wchar_t* pluginRoot;
-    const wchar_t* configPath; XenoHostLogFn log; XenoConfigGetBoolFn configGetBool;
-    XenoConfigGetIntFn configGetInt; XenoConfigGetStringFn configGetString;
-};
-static const std::uint32_t XENO_PLUGIN_HOST_V1_BASE_SIZE = static_cast<std::uint32_t>(offsetof(XenoPluginHostV1, configGetBool));
-
-struct XenoPluginInfoV1 {
-    std::uint32_t size; std::uint32_t requiredHostApi; wchar_t id[64];
-    wchar_t version[32]; wchar_t description[160]; std::uint64_t exclusiveCapabilities;
-};
-static const std::uint32_t XENO_PLUGIN_INFO_V1_BASE_SIZE = static_cast<std::uint32_t>(offsetof(XenoPluginInfoV1, exclusiveCapabilities));
-'''
+_SDK = Path(__file__).with_name("sdk")
 
 
 def _cpp_literal(value: str) -> str:
@@ -818,9 +937,10 @@ def initialize_native_mod(
     description: str = "Space Rangers HD native plugin",
     author: str = "Xenomorphchyma",
     capability: str = "none",
+    settings: bool = False,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Create a minimal, auditable Host API V1 plugin tested with Loader 0.8.0."""
+    """Create a minimal, auditable Host API V1 plugin with optional menu support."""
 
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,62}", plugin_id) is None:
         raise ValueError("plugin id должен начинаться с латинской буквы и содержать до 63 ASCII-символов")
@@ -837,6 +957,9 @@ def initialize_native_mod(
         root / "SOURCE" / "Native" / "build.ps1",
         project_file,
     ]
+    source_dir = root / "SOURCE" / "Native" / plugin_id
+    if settings:
+        generated.append(source_dir / "xeno_settings_v1.h")
     existing = [item for item in generated if item.exists()]
     if existing and not overwrite:
         raise FileExistsError("Не перезаписаны существующие файлы: " + ", ".join(str(item) for item in existing))
@@ -858,9 +981,21 @@ def initialize_native_mod(
     capability_cpp = (
         "XENO_PLUGIN_CAP_GALAXY_GENERATOR" if capability == "galaxy-generator" else "0"
     )
-    cpp = f'''#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include "xeno_plugin_api.h"
+    handler = startup = ""
+    ini = "[Plugin]\nEnabled=1\n"
+    if settings:
+        handler = (_SDK / "example.cpp").read_text(encoding="utf-8")
+        startup = '''    if (host->size >= sizeof(XenoPluginHostV1) && host->configGetInt && host->configGetBool) {
+        current.chance = host->configGetInt(host->configPath,L"Rules",L"Chance",10,0,100);
+        current.delay = host->configGetInt(host->configPath,L"Rules",L"Delay",5,1,300);
+        if (host->configGetBool(host->configPath,L"General",L"InstallHooks",FALSE)) {
+            // Install verified startup-only hooks here.
+        }
+    }
+'''
+        ini += "\n[General]\n; @bool\nInstallHooks=0\n\n[Rules]\n; 0..100\nChance=10\n; 1..300\nDelay=5\n"
+    cpp = f'''#include "xeno_plugin_api.h"
+{handler}
 
 extern "C" BOOL WINAPI XenoPlugin_Query(XenoPluginInfoV1* info) {{
     if (!info || info->size < XENO_PLUGIN_INFO_V1_BASE_SIZE) return FALSE;
@@ -874,7 +1009,7 @@ extern "C" BOOL WINAPI XenoPlugin_Query(XenoPluginInfoV1* info) {{
 
 extern "C" DWORD WINAPI XenoPlugin_Initialize(const XenoPluginHostV1* host) {{
     if (!host || host->size < XENO_PLUGIN_HOST_V1_BASE_SIZE || host->apiVersion < XENO_NATIVE_HOST_API_V1) return 1;
-    if (host->log) host->log(L"{_cpp_literal(plugin_id)}", L"initialized");
+{startup}    if (host->log) host->log(L"{_cpp_literal(plugin_id)}", L"initialized");
     // Install only signature-verified hooks here. Return non-zero before partial mutation on unsupported EXE.
     return 0;
 }}
@@ -889,6 +1024,8 @@ EXPORTS
     XenoPlugin_Query=_XenoPlugin_Query@4
     XenoPlugin_Initialize=_XenoPlugin_Initialize@4
 '''
+    if settings:
+        definition += "    XenoPlugin_SettingsV1=_XenoPlugin_SettingsV1@4\n"
     build_script = f'''param([string]$OutputDirectory = (Join-Path $PSScriptRoot "..\\..\\Native"))
 $ErrorActionPreference = "Stop"
 $vswhere = "${{env:ProgramFiles(x86)}}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
@@ -907,7 +1044,7 @@ try {{
     $env:INCLUDE = @((Join-Path $vc "include"),(Join-Path $kits "Include\\$sdk\\ucrt"),(Join-Path $kits "Include\\$sdk\\shared"),(Join-Path $kits "Include\\$sdk\\um")) -join ";"
     $env:LIB = @((Join-Path $vc "lib\\x86"),(Join-Path $kits "Lib\\$sdk\\ucrt\\x86"),(Join-Path $kits "Lib\\$sdk\\um\\x86")) -join ";"
     $dll = Join-Path $temp "{plugin_id}.XenoPlugin.dll"
-    & $cl /nologo /MT /O2 /EHsc /std:c++17 /W4 /permissive- /LD (Join-Path $PSScriptRoot "{plugin_id}\\{plugin_id}.cpp") "/I$(Join-Path $PSScriptRoot "{plugin_id}")" ("/Fo" + $temp + "\\") "/Fe:$dll" /link /Brepro "/DEF:$(Join-Path $PSScriptRoot "{plugin_id}\\{plugin_id}.def")"
+    & $cl /nologo /MT /O2 /EHsc /std:c++17 /utf-8 /W4 /permissive- /LD (Join-Path $PSScriptRoot "{plugin_id}\\{plugin_id}.cpp") "/I$(Join-Path $PSScriptRoot "{plugin_id}")" ("/Fo" + $temp + "\\") "/Fe:$dll" /link /Brepro "/DEF:$(Join-Path $PSScriptRoot "{plugin_id}\\{plugin_id}.def")"
     if ($LASTEXITCODE -ne 0) {{ throw "MSVC failed with exit code $LASTEXITCODE." }}
     Copy-Item -LiteralPath $dll -Destination (Join-Path $OutputDirectory "{plugin_id}.XenoPlugin.dll") -Force
 }} finally {{
@@ -933,6 +1070,8 @@ project = "{relative_mod}/SOURCE/Native/build.ps1"
 mode = "prebuilt"
 outputs = ["{relative_mod}/Native/{plugin_id}.XenoPlugin.dll"]
 '''
+    if settings:
+        project_text = project_text.replace("[variants.release]", "[variants.release]\nembed_native_defaults = true")
     contents: dict[Path, tuple[str, str]] = {
         root / "ModuleInfo.txt": (
             # A plugin-only mod has no CFG or install.txt; without
@@ -942,13 +1081,16 @@ outputs = ["{relative_mod}/Native/{plugin_id}.XenoPlugin.dll"]
             # UTF-16 LE with BOM reads the same on every Windows code page.
             "utf-16",
         ),
-        root / "Native" / f"{plugin_id}.XenoPlugin.ini": ("[Plugin]\nEnabled=1\n", "utf-8"),
-        root / "SOURCE" / "Native" / plugin_id / "xeno_plugin_api.h": (_SDK_HEADER, "utf-8"),
+        root / "Native" / f"{plugin_id}.XenoPlugin.ini": (ini, "utf-8"),
+        root / "SOURCE" / "Native" / plugin_id / "xeno_plugin_api.h": ((_SDK / "xeno_plugin_api.h").read_text(encoding="utf-8"), "utf-8"),
         root / "SOURCE" / "Native" / plugin_id / f"{plugin_id}.cpp": (cpp, "utf-8"),
         root / "SOURCE" / "Native" / plugin_id / f"{plugin_id}.def": (definition, "ascii"),
         root / "SOURCE" / "Native" / "build.ps1": (build_script, "utf-8"),
         project_file: (project_text, "utf-8"),
     }
+    if settings:
+        header = "xeno_settings_v1.h"
+        contents[source_dir / header] = ((_SDK / header).read_text(encoding="utf-8"), "utf-8")
     temporary_files: list[tuple[Path, Path]] = []
     try:
         for destination, (content, encoding) in contents.items():
@@ -968,8 +1110,10 @@ outputs = ["{relative_mod}/Native/{plugin_id}.XenoPlugin.dll"]
         "schema": "srhd-modkit-native-loader-init-v1",
         "root": str(root),
         "plugin_id": plugin_id,
-        "loader_minimum_version": NATIVE_LOADER_VERSION,
-        "loader_tested_version": NATIVE_LOADER_TESTED_VERSION,
+        "loader_minimum_version": "0.8.4" if settings else NATIVE_LOADER_VERSION,
+        "settings": settings,
+        "loader_tested_version": None if settings else NATIVE_LOADER_TESTED_VERSION,
+        "settings_version": "0.8.4" if settings else None,
         "loader_source": NATIVE_LOADER_SOURCE_URL,
         "host_api": NATIVE_HOST_API,
         "files": [str(path) for path in generated],

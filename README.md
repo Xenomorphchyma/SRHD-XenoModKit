@@ -1,4 +1,15 @@
-# SRHD XenoModKit 1.0.0
+# SRHD XenoModKit 1.1.0
+
+XenoModKit 1.1.0 поддерживает меню XenoNativeLoader 0.8.4. Команда
+`native init --settings` создаёт плагин с примером применения, отката и встроенным INI.
+`native inspect` и `native validate` проверяют имена экспортов и ресурс `XENO_DEFAULT_INI` без запуска DLL.
+`native log XenoNative.log` показывает, какие настройки можно применить в меню и какие требуют перезапуска.
+[Инструкция для авторов модов](NATIVE_LOADER_RU.md#настройки-в-меню).
+
+`project deploy` сохраняет существующие INI автоматических DLL со встроенными значениями.
+Проверьте `project deploy --dry-run` перед заменой. Команды `audit` и `release check` объединяют
+одинаковые предупреждения в консоли. Ключ `--verbose` показывает все места, `--json` сохраняет
+полный перечень и исходные счётчики.
 
 Headless modding toolkit for **Space Rangers HD: A War Apart** / **Космические рейнджеры HD: Революция**.
 

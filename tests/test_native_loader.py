@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from srhd_modkit.audit import audit_mod
+from srhd_modkit.native_settings import settings_log, settings_schema, default_resource
 from srhd_modkit.blockpar import parse_blockpar
 from srhd_modkit.native_loader import (
     initialize_native_mod,
@@ -389,6 +390,94 @@ class NativeLoaderTests(unittest.TestCase):
             project = load_project(root.parent)
             self.assertEqual(project.external_builds[0]["kind"], "xeno-native-plugin")
             self.assertEqual(project.external_builds[0]["mode"], "prebuilt")
+
+    def test_exact_exports_and_ini_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name) / "Example"
+            _mod(root)
+            dll = root / "Native" / "Nested" / "Example.XenoPlugin.dll"
+            dll.parent.mkdir(parents=True)
+            dll.write_bytes(_plugin_dll(extra_export="_XenoPlugin_SettingsV1@4").replace(
+                b"XenoPlugin_Query", b"xenoPlugin_Query"))
+            report = validate_native_mod(root)
+            self.assertFalse(report.valid)
+            self.assertIn("native-loader-settings-export-invalid", {i.code for i in report.issues})
+            dll.write_bytes(_plugin_dll(extra_export="XenoPlugin_SettingsV1"))
+            dll.with_suffix(".ini").write_text(
+                "[Plugin]\nEnabled=1 # active\n[Demo]\n; -10..10\nDelta=-5 ; ok\ndelta=5\n", encoding="utf8")
+            report = validate_native_mod(root)
+            self.assertTrue(report.valid)
+            self.assertTrue(report.plugins[0].pe.as_dict()["settings_export"])
+            self.assertEqual(report.plugins[0].settings[-1]["range"], [-10, 10])
+            self.assertEqual([i.code for i in report.issues], ["native-loader-settings-invalid"])
+            for value in ("-11", "11", "abc"):
+                self.assertTrue(settings_schema(f"[Demo]\n; -10..10\nDelta={value}")[1])
+
+    def test_default_types_and_bounds_survive_a_missing_comment(self) -> None:
+        defaults, _ = settings_schema("[UI]\n; -10..10\nScale=-1\nShowPanel=yes\n")
+        _, errors = settings_schema("[UI]\nScale=11\nShowPanel=4\n", defaults)
+        self.assertEqual(len(errors), 2)
+        self.assertFalse(settings_schema("[UI]\nScale=0\nShowPanel=1\n", defaults)[1])
+
+    def test_settings_template_opt_in_and_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name) / "Example"
+            folder = root / "SOURCE" / "Native" / "Sample"
+            folder.mkdir(parents=True)
+            header = folder / "xeno_settings_v1.h"
+            header.write_text("keep", encoding="ascii")
+            with self.assertRaises(FileExistsError):
+                initialize_native_mod(root, plugin_id="Sample", settings=True)
+            header.unlink()
+            result = initialize_native_mod(root, plugin_id="Sample", settings=True)
+            self.assertEqual(result["loader_minimum_version"], "0.8.4")
+            self.assertIn("embed_native_defaults = true", (root.parent / "srhd-modkit.toml").read_text())
+            self.assertIn("XenoDraftV1", header.read_text(encoding="utf8"))
+            cpp = (folder / "Sample.cpp").read_text(encoding="utf8")
+            self.assertIn("XENO_SETTINGS_TEST", cpp)
+            self.assertIn("RequireRestart", cpp)
+            self.assertIn("XenoPlugin_SettingsV1=_XenoPlugin_SettingsV1@4", (folder / "Sample.def").read_text())
+
+    def test_settings_log_sessions_and_openings(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "XenoNative.log"
+            path.write_text(
+                "[date] session_start version=0.8.4 id=A pid=1\n"
+                "[date] settings_policy plugin=Old live=[A.B] restart=[]\n"
+                "[date] settings_open pages=1\n"
+                "[date] settings_policy plugin=XenoModTabs live=[UI.Sort,UI.List] restart=[]\n"
+                "[date] settings_open pages=1\n"
+                "[date] settings_save=live changes=1\n"
+                "[date] session_start version=0.8.4 id=B pid=2\n"
+                "[date] settings_rollback=failed error=5\n", encoding="utf8")
+            session = settings_log(path, "A")
+            self.assertEqual(session["plugins"], {"XenoModTabs": {"live": ["UI.Sort", "UI.List"], "restart": []}})
+            self.assertEqual(session["events"], ["settings_save=live changes=1"])
+            self.assertEqual(settings_log(path)["plugins"], {})
+            self.assertEqual(settings_log(path)["events"], ["settings_rollback=failed error=5"])
+            with self.assertRaises(ValueError):
+                settings_log(path, "unknown")
+
+    def test_embedded_ini_bounds_and_pe_inspection(self) -> None:
+        data = bytearray(_plugin_dll())
+        directory = 0x80 + 24 + 96
+        base = 0x380
+        struct.pack_into("<II", data, directory + 16, 0x1180, 0x100)
+        key = "XENO_DEFAULT_INI"
+        payload = b"[Rules]\nChance=10\n"
+        for pos, ident, child in ((0, 10, 0x80000020), (32, 0x80000070, 0x80000040), (64, 0, 96)):
+            struct.pack_into("<HHII", data, base + pos + 12, 0, 1, ident, child)
+        struct.pack_into("<II", data, base + 96, 0x1220, len(payload))
+        struct.pack_into("<H", data, base + 112, len(key))
+        data[base + 114:base + 114 + 2 * len(key)] = key.encode("utf-16-le")
+        data[base + 160:base + 160 + len(payload)] = payload
+        with tempfile.TemporaryDirectory() as name:
+            dll = Path(name) / "Demo.dll"
+            dll.write_bytes(data)
+            self.assertEqual(inspect_native_dll(dll).defaults, payload)
+            struct.pack_into("<I", data, base + 20, 0x80000101)
+            with self.assertRaises(ValueError):
+                default_resource(data, directory, lambda rva, size: rva - 0xE00)
 
     def test_native_init_never_overwrites_another_mods_project(self) -> None:
         with tempfile.TemporaryDirectory() as name:

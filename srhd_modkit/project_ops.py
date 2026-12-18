@@ -701,6 +701,18 @@ def plan_project(
             set(existing).union(*(row["outputs"] for row in artifact_rows)),
             key=str.casefold,
         )
+        from .native_settings import embedding_inputs
+        embed = variant_config.get("embed_native_defaults", False)
+        embedded = []
+        if not isinstance(embed, bool):
+            issues.append({"severity": "error", "code": "invalid-embed-option",
+                           "message": "embed_native_defaults должен быть true или false"})
+        elif embed:
+            try:
+                embedded = embedding_inputs(outputs)
+                outputs = [p for p in outputs if p not in embedded]
+            except ValueError as exc:
+                issues.append({"severity": "error", "code": "invalid-native-layout", "message": str(exc)})
     prefix = _safe_relative(
         str(_expand(variant_config.get("prefix", project.prefix), variables, "variant.prefix")),
         "variant.prefix",
@@ -745,6 +757,7 @@ def plan_project(
         "external_builds": _external_build_report(project),
         "files": {
             "game": outputs,
+            "embedded": embedded,
             "release": [f"{prefix.rstrip('/')}/{item}" for item in outputs],
             "excluded": sorted(excluded, key=str.casefold),
         },

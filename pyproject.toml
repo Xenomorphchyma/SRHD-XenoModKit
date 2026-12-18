@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "srhd-modkit"
-version = "1.0.0"
+version = "1.1.0"
 description = "Safe inspection, conversion and release tools for Space Rangers HD mods"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -29,7 +29,7 @@ where = ["."]
 include = ["srhd_modkit*"]
 
 [tool.setuptools.package-data]
-srhd_modkit = ["schemas/*.json"]
+srhd_modkit = ["schemas/*.json", "sdk/*.h", "sdk/*.cpp"]
 
 [tool.ruff]
 # Ruff is a lint complement to the test suite, not a formatter: it catches the
