@@ -24,6 +24,8 @@ def cmd_native_log(args: argparse.Namespace) -> int:
             print(plugin)
             print("  Без перезапуска: " + (", ".join(groups["live"]) or "—"))
             print("  С перезапуском: " + (", ".join(groups["restart"]) or "—"))
+            if groups.get("new_game_only"):
+                print("  Только для новой игры: " + ", ".join(groups["new_game_only"]))
         for event in result["events"]:
             print(event)
     return 0
@@ -57,6 +59,9 @@ def cmd_native_validate(args: argparse.Namespace) -> int:
                       f"XENO_DEFAULT_INI={plugin['pe']['embedded_defaults']}")
                 if plugin["pe"]["embedded_manifest"]:
                     print("  Встроенный манифест XENO_MANIFEST_INI")
+                scoped = [row["name"] for row in plugin["settings"] if row.get("new_game_only_hint")]
+                if scoped:
+                    print("  Только для новой игры (по исходникам): " + ", ".join(scoped))
         if result["plugins"]:
             print(f"Минимальная версия загрузчика  {result['loader']['minimum_version']}")
         for issue in result["issues"]:

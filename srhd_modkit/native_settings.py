@@ -134,6 +134,8 @@ def settings_schema(text: str, template: dict | None = None) -> tuple[dict, list
         else:
             kind = "int" if numeric else "text"
         row = {"name": label, "kind": kind}
+        if default.get("new_game_only_hint"):
+            row["new_game_only_hint"] = True
         if kind == "bool" and not literal_bool and token not in ("0", "1"):
             errors.append(f"{label} ожидает переключатель")
         elif kind == "int":
@@ -157,6 +159,7 @@ def settings_schema(text: str, template: dict | None = None) -> tuple[dict, list
 
 def settings_log(path: str | Path, session: str | None = None) -> dict:
     policy = re.compile(r"settings_policy plugin=(.*?) live=\[(.*?)\] restart=\[(.*?)\]")
+    scope = re.compile(r"settings_new_game_only plugin=(.*?) keys=\[(.*?)\]")
     result = None
     pending = {}
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
@@ -178,11 +181,15 @@ def settings_log(path: str | Path, session: str | None = None) -> dict:
                 plugin, live, restart = match.groups()
                 pending[plugin] = {"live": live.split(",") if live else [],
                                    "restart": restart.split(",") if restart else []}
+            elif match := scope.fullmatch(line):
+                plugin, keys = match.groups()
+                if plugin in pending and keys:
+                    pending[plugin]["new_game_only"] = keys.split(",")
             elif line.startswith("settings_open "):
                 result["plugins"], pending = pending, {}
                 result["menu_opens"] += 1
             elif line.startswith(("settings_save=", "settings_restart=", "settings_rollback=",
-                                  "settings_live=", "ini_defaults=skipped")):
+                                  "settings_live=", "settings_stall ", "ini_defaults=skipped")):
                 result["events"].append(line)
     if result is None:
         raise ValueError("Сессия XenoNativeLoader не найдена")
@@ -221,7 +228,8 @@ def literal_bindings(source: str) -> dict:
         r'^\s*(?:if\s*\(\s*)?\w+\.Bind\(\s*L"([A-Za-z0-9_. -]+)"\s*,\s*'
         r'L"([A-Za-z0-9_. -]+)"\s*,\s*[\w.]+\s*,\s*(-?\d{1,10})\s*,\s*(-?\d{1,10})\s*\)'
     )
-    for line in re.sub(r"/\*.*?\*/", "", source, flags=re.S).splitlines():
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    for line in source.splitlines():
         match = pattern.match(line)
         if not match:
             continue
@@ -232,4 +240,10 @@ def literal_bindings(source: str) -> dict:
         if ident in bindings and bindings[ident] != hint:
             ambiguous.add(ident)
         bindings[ident] = hint
-    return {key: value for key, value in bindings.items() if key not in ambiguous}
+    hints = {key: value for key, value in bindings.items() if key not in ambiguous}
+    for group, name in re.findall(
+        r'^\s*\w+\.NewGameOnly\(\s*L"([A-Za-z0-9_. -]+)"\s*,\s*L"([A-Za-z0-9_. -]+)"\s*\)\s*;',
+        source, re.M,
+    ):
+        hints.setdefault((group.casefold(), name.casefold()), {})["new_game_only_hint"] = True
+    return hints

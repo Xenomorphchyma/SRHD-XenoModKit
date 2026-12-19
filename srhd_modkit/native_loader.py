@@ -988,12 +988,14 @@ def initialize_native_mod(
         startup = '''    if (host->size >= sizeof(XenoPluginHostV1) && host->configGetInt && host->configGetBool) {
         current.chance = host->configGetInt(host->configPath,L"Rules",L"Chance",10,0,100);
         current.delay = host->configGetInt(host->configPath,L"Rules",L"Delay",5,1,300);
+        current.startingCredits = host->configGetInt(host->configPath,L"Rules",L"StartingCredits",1000,0,100000);
         if (host->configGetBool(host->configPath,L"General",L"InstallHooks",FALSE)) {
             // Install verified startup-only hooks here.
         }
     }
 '''
         ini += "\n[General]\n; @bool\nInstallHooks=0\n\n[Rules]\n; 0..100\nChance=10\n; 1..300\nDelay=5\n"
+        ini += "; 0..100000\nStartingCredits=1000\n"
     cpp = f'''#include "xeno_plugin_api.h"
 {handler}
 

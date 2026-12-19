@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from srhd_modkit.audit import audit_mod
-from srhd_modkit.native_settings import settings_log, settings_schema, default_resource
+from srhd_modkit.native_settings import settings_log, settings_schema, default_resource, literal_bindings
 from srhd_modkit.blockpar import parse_blockpar
 from srhd_modkit.native_loader import (
     initialize_native_mod,
@@ -436,7 +436,31 @@ class NativeLoaderTests(unittest.TestCase):
             cpp = (folder / "Sample.cpp").read_text(encoding="utf8")
             self.assertIn("XENO_SETTINGS_TEST", cpp)
             self.assertIn("RequireRestart", cpp)
+            self.assertIn("NewGameOnly", header.read_text(encoding="utf8"))
+            hints = literal_bindings(cpp)
+            fields, errors = settings_schema("[Rules]\nStartingCredits=900\nDelay=1", hints)
+            self.assertFalse(errors)
+            self.assertTrue(fields["rules","startingcredits"]["new_game_only_hint"])
+            self.assertEqual(fields["rules","startingcredits"]["range"], [0, 100000])
+            self.assertNotIn("new_game_only_hint", fields["rules","delay"])
             self.assertIn("XenoPlugin_SettingsV1=_XenoPlugin_SettingsV1@4", (folder / "Sample.def").read_text())
+
+    def test_new_game_only_is_independent_of_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "XenoNative.log"
+            path.write_text(
+                "session_start id=A version=0.8.4\n"
+                "settings_policy plugin=Demo live=[UI.A,UI.B] restart=[UI.C]\n"
+                "settings_new_game_only plugin=Demo keys=[UI.B,UI.C]\n"
+                "settings_open pages=1\n"
+                "settings_stall page=1 stage=layout elapsed_ms=2010\n", encoding="utf8")
+            data = settings_log(path)
+            self.assertEqual(data["plugins"]["Demo"], {
+                "live": ["UI.A","UI.B"], "restart": ["UI.C"], "new_game_only": ["UI.B","UI.C"]})
+            self.assertEqual(len(data["events"]), 1)
+            with path.open("a", encoding="utf8") as stream:
+                stream.write("settings_policy plugin=Demo live=[UI.A] restart=[]\nsettings_open pages=1\n")
+            self.assertNotIn("new_game_only", settings_log(path)["plugins"]["Demo"])
 
     def test_settings_log_sessions_and_openings(self) -> None:
         with tempfile.TemporaryDirectory() as name:

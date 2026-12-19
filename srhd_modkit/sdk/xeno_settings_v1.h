@@ -24,6 +24,10 @@ struct XenoSettingsV1
     enum Kind : DWORD { Unspecified, Integer, Switch };
     Kind type=Unspecified;
     int minimum=0, maximum=0;
+    // Optional Query metadata, independent of Live/Restart. Older loaders
+    // still receive type and bounds when they provide the previous V1 size.
+    enum Flag : DWORD { NewGameOnlyFlag=1 };
+    DWORD flags=0;
     static bool Valid(const XenoSettingsV1* r) noexcept
     {
         return r && r->size>=offsetof(XenoSettingsV1,type);
@@ -31,7 +35,7 @@ struct XenoSettingsV1
     DWORD Describe(int lo,int hi,Result result=Live) noexcept
     {
         if (lo>hi) return Restart;
-        if (op==Query && size>=sizeof(XenoSettingsV1))
+        if (op==Query && size>=offsetof(XenoSettingsV1,flags))
         {
             type=(lo==0 && hi==1)?Switch:Integer;
             minimum=lo;
@@ -43,6 +47,11 @@ struct XenoSettingsV1
     bool Is(const wchar_t* group,const wchar_t* name) const noexcept
     {
         return section && key && !_wcsicmp(section,group) && !_wcsicmp(key,name);
+    }
+    void NewGameOnly(const wchar_t* group,const wchar_t* name) noexcept
+    {
+        if (op==Query && size>=sizeof(XenoSettingsV1) && Is(group,name))
+            flags|=NewGameOnlyFlag;
     }
     DWORD RequireRestart(const wchar_t* why) noexcept
     {

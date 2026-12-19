@@ -3,7 +3,7 @@
 #include "xeno_settings_v1.h"
 #include <utility>
 
-struct Rules { int chance=10; int delay=5; };
+struct Rules { int chance=10; int delay=5; int startingCredits=1000; };
 // Populate at startup from the INI. Read these values on the game thread.
 // Background workers require synchronization.
 static Rules current;
@@ -13,13 +13,16 @@ extern "C" DWORD WINAPI XenoPlugin_SettingsV1(XenoSettingsV1* r)
     using S=XenoSettingsV1;
     static XenoDraftV1<Rules> draft;
     return draft.Run(r,current,[](S& request,Rules& pending) -> DWORD {
+        // Read this value only when creating a campaign.
+        request.NewGameOnly(L"Rules",L"StartingCredits");
         if (request.Is(L"General",L"InstallHooks"))
         {
             request.Describe(0,1,S::Restart);
             return request.RequireRestart(L"Мод подключает обработчики при запуске игры.");
         }
         if (request.Bind(L"Rules",L"Chance",pending.chance,0,100) ||
-            request.Bind(L"Rules",L"Delay",pending.delay,1,300))
+            request.Bind(L"Rules",L"Delay",pending.delay,1,300) ||
+            request.Bind(L"Rules",L"StartingCredits",pending.startingCredits,0,100000))
             return S::Live;
         return S::Restart;
     });
@@ -40,7 +43,18 @@ int main()
     r.size=offsetof(S,type);
     r.section=L"Rules";r.key=L"Delay";
     assert(run(S::Query)==S::Live && r.type==S::Unspecified);
+    r.key=L"StartingCredits";
+    r.size=offsetof(S,flags);
+    assert(run(S::Query)==S::Live && r.type==S::Integer && r.maximum==100000 && !r.flags);
     r.size=sizeof(S);
+    assert(run(S::Query)==S::Live && r.flags==S::NewGameOnlyFlag);
+    r.flags=0;
+    r.value=L"2500";
+    assert(run(S::Begin)==S::Live && run(S::Set)==S::Live && !r.flags);
+    assert(run(S::Check)==S::Live && run(S::Publish)==S::Live && current.startingCredits==2500);
+    assert(run(S::Rollback)==S::Live && current.startingCredits==1000);
+    r.key=L"Delay";
+    assert(run(S::Query)==S::Live && !r.flags);
     assert(run(S::Query)==S::Live && r.type==S::Integer && r.minimum==1 && r.maximum==300);
     r.section=L"General";r.key=L"InstallHooks";
     assert(run(S::Query)==S::Restart && r.reason[0]);
